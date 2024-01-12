@@ -1,0 +1,16 @@
+node_modules/
+.DS_Store
+.env
+.env.*
+dist/
+build/
+coverage/
+.cache/
+artifacts/
+.cache-loader/
+.yarn/
+.pnp.*
+*.log
+# Never commit these local files
+github_accounts.csv
+project_description.txt
