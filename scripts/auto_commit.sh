@@ -32,3 +32,7 @@ do_commit() {
   GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" git add -A
   GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" git commit -m "$message"
 }
+
+if [[ ${1:-} != "" && ${2:-} != "" && ${3:-} != "" ]]; then
+  do_commit "$1" "$2" "$3"
+fi

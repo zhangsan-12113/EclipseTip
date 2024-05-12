@@ -6,6 +6,11 @@ interface IERC20 {
     function transfer(address to, uint256 value) external returns (bool);
 }
 
+interface IClaimRegistry {
+    function isConsumed(bytes32 key) external view returns (bool);
+    function consume(bytes32 key, address claimer) external;
+}
+
 contract FeeManager {
     address public immutable owner;
     uint256 public feeBasisPoints; // e.g., 50 = 0.5%
@@ -37,6 +42,7 @@ contract FeeManager {
 }
 
 contract RedEnvelopeManager {
+    enum EnvelopeStatus { None, Active, Closed }
     struct Envelope {
         uint256 id;
         address creator;
@@ -50,16 +56,24 @@ contract RedEnvelopeManager {
     }
 
     event EnvelopeCreated(uint256 indexed id, address indexed creator, address token, uint256 deadline);
+    event Funded(uint256 indexed id, address indexed from, uint256 amount, uint256 totalFund);
     event ClaimRequested(uint256 indexed id, address indexed claimer);
     event ClaimConfirmed(uint256 indexed id, address indexed claimer, uint256 amount);
     event Refunded(uint256 indexed id, uint256 amount);
+    event FeesSwept(address indexed token, address indexed recipient, uint256 amount);
 
     uint256 public nextId;
     mapping(uint256 => Envelope) public envelopes;
     FeeManager public immutable feeManager;
+    IClaimRegistry public immutable claimRegistry;
 
-    constructor(FeeManager _feeManager) {
+    constructor(FeeManager _feeManager, IClaimRegistry _registry) {
         feeManager = _feeManager;
+        claimRegistry = _registry;
+    }
+
+    function _claimKey(uint256 id, address claimer) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(id, claimer));
     }
 
     function createEnvelope(
@@ -78,7 +92,7 @@ contract RedEnvelopeManager {
             totalFund: 0,
             claimedAmount: 0,
             deadline: deadline,
-            status: 1,
+            status: uint8(EnvelopeStatus.Active),
             envelopeType: envelopeType
         });
         emit EnvelopeCreated(id, msg.sender, token, deadline);
@@ -92,12 +106,14 @@ contract RedEnvelopeManager {
         IERC20 token = IERC20(e.token);
         require(token.transferFrom(msg.sender, address(this), amount), "TRANSFER_FAILED");
         e.totalFund += amount;
+        emit Funded(id, msg.sender, amount, e.totalFund);
     }
 
     function claim(uint256 id) external {
         Envelope storage e = envelopes[id];
         require(e.creator != address(0), "NOT_FOUND");
         require(block.timestamp < e.deadline, "EXPIRED");
+        require(!claimRegistry.isConsumed(_claimKey(id, msg.sender)), "ALREADY_CLAIMED");
         emit ClaimRequested(id, msg.sender);
     }
 
@@ -107,11 +123,26 @@ contract RedEnvelopeManager {
         require(block.timestamp < e.deadline, "EXPIRED");
         require(amount > 0, "ZERO_AMOUNT");
         require(e.claimedAmount + amount <= e.totalFund, "INSUFFICIENT_FUND");
+        bytes32 key = _claimKey(id, claimer);
+        require(!claimRegistry.isConsumed(key), "ALREADY_CLAIMED");
         uint256 fee = feeManager.calculateFee(amount);
         uint256 payout = amount - fee;
         e.claimedAmount += amount;
         require(IERC20(e.token).transfer(claimer, payout), "PAYOUT_FAILED");
+        claimRegistry.consume(key, claimer);
         emit ClaimConfirmed(id, claimer, amount);
+    }
+
+    function batchConfirmClaims(
+        uint256[] calldata ids,
+        address[] calldata claimers,
+        uint256[] calldata amounts
+    ) external {
+        uint256 len = ids.length;
+        require(len == claimers.length && len == amounts.length, "ARRAY_LENGTH_MISMATCH");
+        for (uint256 i = 0; i < len; i++) {
+            confirmClaim(ids[i], claimers[i], amounts[i]);
+        }
     }
 
     function refundEnvelope(uint256 id) external {
@@ -124,4 +155,45 @@ contract RedEnvelopeManager {
         require(IERC20(e.token).transfer(e.creator, remaining), "REFUND_FAILED");
         emit Refunded(id, remaining);
     }
+
+    function getEnvelope(uint256 id) external view returns (
+        uint256,
+        address,
+        address,
+        bytes32,
+        uint256,
+        uint256,
+        uint256,
+        uint8,
+        uint8
+    ) {
+        Envelope storage e = envelopes[id];
+        require(e.creator != address(0), "NOT_FOUND");
+        return (
+            e.id,
+            e.creator,
+            e.token,
+            e.encryptedPayloadHash,
+            e.totalFund,
+            e.claimedAmount,
+            e.deadline,
+            e.status,
+            e.envelopeType
+        );
+    }
+
+    function remainingAmount(uint256 id) external view returns (uint256) {
+        Envelope storage e = envelopes[id];
+        require(e.creator != address(0), "NOT_FOUND");
+        return e.totalFund - e.claimedAmount;
+    }
+
+    // Allows protocol owner (from FeeManager) to sweep accumulated fees (token balances)
+    function sweepFees(address token, address recipient, uint256 amount) external {
+        require(msg.sender == feeManager.owner(), "ONLY_PROTOCOL_OWNER");
+        require(recipient != address(0), "BAD_RECIPIENT");
+        require(IERC20(token).transfer(recipient, amount), "SWEEP_FAILED");
+        emit FeesSwept(token, recipient, amount);
+    }
 }
+// add registry reference and consume flow
